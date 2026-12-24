@@ -1,0 +1,242 @@
+name: Build RC Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Check required files
+        run: |
+          # capacitor_config.json (underscore) -> capacitor.config.json (dot)
+          if [ ! -f capacitor.config.json ] && [ -f capacitor_config.json ]; then
+            mv capacitor_config.json capacitor.config.json
+            echo "Renamed capacitor_config.json -> capacitor.config.json"
+          fi
+          # icon + splash resources: use the native/res folder, or unpack native-res.zip (one file, easier to upload)
+          if [ ! -f native/res/mipmap-xxxhdpi/ic_launcher.png ] && [ -f native-res.zip ]; then
+            mkdir -p native && unzip -oq native-res.zip -d native
+            echo "Unpacked native-res.zip -> native/res"
+          fi
+          missing=0
+          for f in index.html package.json capacitor.config.json voice-bridge-entry.js va-nlu.js va-io.js va-app.js va-core.js va-ui.js va-brain.js va-pro.js va-phone.js rc-calc.js rc-journal.js rc-data.js rc-accounts.js rc-metrics.js rc-dash.js; do
+            if [ ! -f "$f" ]; then echo "::error::Missing file in repo root: $f"; missing=1; fi
+          done
+          if [ "$missing" = "1" ]; then exit 1; fi
+          grep -q "voice-bridge.js" index.html || echo "::warning::index.html has no voice-bridge.js script tag - native mic / phone voice will not work"
+          grep -q "va-phone.js" index.html || { echo "::error::index.html does not load va-phone.js"; exit 1; }
+          echo "All required files present."
+
+      - name: Install dependencies (locked if package-lock.json exists)
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "package-lock.json found - exact versions (npm ci)"
+            npm ci --no-audit --no-fund --legacy-peer-deps
+          else
+            echo "::warning::package-lock.json missing - versions may drift. Download the 'package-lock' artifact from this run and upload it to the repo root."
+            npm install --no-audit --no-fund --legacy-peer-deps
+          fi
+          {
+            echo "### Resolved plugin versions"
+            npm ls @capacitor/core @capacitor/android @capacitor/cli @capacitor/filesystem @capacitor/share @capacitor-community/speech-recognition @capacitor-community/text-to-speech --depth=0 2>/dev/null || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save lockfile as artifact (commit it once for stable builds)
+        if: ${{ hashFiles('package-lock.json') == '' }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: package-lock
+          path: package-lock.json
+          retention-days: 30
+
+      - name: Run tests (only if the tests folder was uploaded)
+        run: |
+          for t in tests/nlu-quick.js tests/va-tests.js tests/calc.test.js tests/metrics.test.js tests/journal.test.js; do
+            if [ -f "$t" ]; then node "$t"; else echo "$t not present - skipped"; fi
+          done
+
+      - name: Prepare web assets and bundle native voice bridge
+        run: |
+          mkdir -p www
+          cp index.html va-*.js rc-*.js splash-rc.jpg brand-rc.png www/
+          for f in manifest.json sw.js icon-192.png icon-512.png icon-maskable-512.png; do
+            if [ -f "$f" ]; then cp "$f" www/; else echo "optional file missing, skipped: $f"; fi
+          done
+          npm run build:voice
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Patch generated AndroidManifest (speech services + microphone)
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const p = 'android/app/src/main/AndroidManifest.xml';
+          if (!fs.existsSync(p)) { console.error('Manifest not found: ' + p); process.exit(1); }
+          let x = fs.readFileSync(p, 'utf8');
+          let add = '';
+          ['android.permission.INTERNET',
+           'android.permission.RECORD_AUDIO',
+           'android.permission.MODIFY_AUDIO_SETTINGS'].forEach(function (n) {
+            if (x.indexOf('android:name="' + n + '"') === -1)
+              add += '    <uses-permission android:name="' + n + '" />\n';
+          });
+          if (x.indexOf('android.hardware.microphone') === -1)
+            add += '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n';
+          const actions = ['android.speech.RecognitionService',
+                           'android.intent.action.TTS_SERVICE',
+                           'android.speech.tts.engine.INSTALL_TTS_DATA'];
+          const need = actions.filter(function (a) { return x.indexOf('android:name="' + a + '"') === -1; });
+          const intents = need.map(function (a) {
+            return '        <intent><action android:name="' + a + '" /></intent>\n';
+          }).join('');
+          if (intents) {
+            if (/<\/queries>/.test(x)) x = x.replace('</queries>', intents + '    </queries>');
+            else add += '    <queries>\n' + intents + '    </queries>\n';
+          }
+          if (add) {
+            if (!/<\/manifest>/.test(x)) { console.error('Invalid manifest (no </manifest>)'); process.exit(1); }
+            x = x.replace('</manifest>', add + '</manifest>');
+          }
+          // keyboard: shrink the web view when it opens (notes / diary stay above the keyboard)
+          if (/android:windowSoftInputMode="/.test(x)) x = x.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustResize"');
+          else x = x.replace(/<activity\b/, '<activity android:windowSoftInputMode="adjustResize"');
+          fs.writeFileSync(p, x);
+          console.log('Manifest patched. Added: ' + (add ? 'yes' : 'nothing (already patched)'));
+          NODE
+
+      - name: Generate Android launcher icons
+        continue-on-error: true
+        run: |
+          if [ -f assets/icon.png ]; then
+            npx @capacitor/assets generate --android --iconBackgroundColor '#06080e' --iconBackgroundColorDark '#06080e' --splashBackgroundColor '#06080e' --splashBackgroundColorDark '#06080e'
+          else
+            echo "assets/icon.png not found - default launcher icon will be used"
+          fi
+
+      - name: Sync Capacitor plugins and web assets
+        run: npx cap sync android
+
+      - name: Install Android Back button handler
+        run: |
+          set -e
+          F=$(find android/app/src/main/java -name MainActivity.java)
+          test -f "$F" || { echo "::error::MainActivity.java not found"; exit 1; }
+          PKG=$(grep '^package ' "$F")
+          cat > "$F" <<EOF
+          $PKG
+
+          import android.os.Bundle;
+          import androidx.activity.OnBackPressedCallback;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          getBridge().getWebView().evaluateJavascript("window.RCBack ? window.RCBack() : false",
+                              handled -> { if (!"true".equals(handled)) finish(); });
+                      }
+                  });
+              }
+          }
+          EOF
+          grep -q "window.RCBack" "$F"
+
+      - name: Install RC launcher icon, opening splash screen and header logo
+        run: |
+          set -e
+          RES=android/app/src/main/res
+          test -d "$RES" || { echo "::error::$RES does not exist - Android platform missing"; exit 1; }
+          # remove every default / generated splash image, then install ours (portrait = drawable, landscape = drawable-land)
+          find "$RES" -name 'splash.png' -delete
+          cp -r native/res/. "$RES/"
+          for f in mipmap-xxxhdpi/ic_launcher.png mipmap-xxxhdpi/ic_launcher_round.png mipmap-xxxhdpi/ic_launcher_foreground.png mipmap-mdpi/ic_launcher.png mipmap-anydpi-v26/ic_launcher.xml mipmap-anydpi-v26/ic_launcher_round.xml values/ic_launcher_background.xml drawable/splash.png drawable-land/splash.png; do
+            test -s "$RES/$f" || { echo "::error::custom icon/splash resource missing after install: $f"; exit 1; }
+          done
+          cmp -s native/res/mipmap-xxxhdpi/ic_launcher.png "$RES/mipmap-xxxhdpi/ic_launcher.png" || { echo "::error::launcher icon was not replaced"; exit 1; }
+          grep -q 'android:icon="@mipmap/ic_launcher"' android/app/src/main/AndroidManifest.xml || { echo "::error::AndroidManifest does not use @mipmap/ic_launcher"; exit 1; }
+          grep -rq "@drawable/splash" "$RES/values" || echo "::warning::launch theme does not reference @drawable/splash - the native pre-Android-12 splash may not show (the in-app splash still does)"
+          test -s www/splash-rc.jpg && test -s www/brand-rc.png && grep -q 'id="rc-splash"' www/index.html && grep -q 'brand-rc.png' www/index.html || { echo "::error::splash / header logo is not wired into www/index.html"; exit 1; }
+          echo "- Custom launcher icon, splash screen and header logo installed" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Force Java 17 in native plugins (fix invalid source release 21)
+        run: |
+          for f in node_modules/@capacitor-community/*/android/build.gradle node_modules/@capacitor/*/android/build.gradle; do
+            [ -f "$f" ] || continue
+            sed -i -E 's/VERSION_(1[89]|2[0-9])/VERSION_17/g; s/(sourceCompatibility|targetCompatibility)[ =]+"?(1[89]|2[0-9])"?/\1 JavaVersion.VERSION_17/g; s/jvmTarget *= *"?(1[89]|2[0-9])"?/jvmTarget = "17"/g' "$f"
+            echo "== $f"; grep -nE "Compatibility|jvmTarget|VERSION_" "$f" || true
+          done
+          if grep -rnE "VERSION_(1[89]|2[0-9])" node_modules/@capacitor-community/*/android/build.gradle; then
+            echo "::error::Plugin still requests Java > 17"; exit 1
+          fi
+
+      # ------------------------------------------------------------------
+      # ------------------------------------------------------------------
+      - name: Configure fixed signing key
+        run: |
+          node - <<'NODE'
+          const fs = require('fs'), p = 'android/app/build.gradle';
+          let g = fs.readFileSync(p, 'utf8');
+          const ks = process.env.GITHUB_WORKSPACE + '/rc-debug.keystore';
+          if (g.split('buildTypes {').length !== 2) process.exit(1);
+          g = g.replace('buildTypes {', "signingConfigs {\n        debug {\n            storeFile file('" + ks + "')\n            storePassword 'android'\n            keyAlias 'androiddebugkey'\n            keyPassword 'android'\n        }\n    }\n\n    buildTypes {");
+          fs.writeFileSync(p, g);
+          NODE
+
+      - name: Use the fixed signing key (APK updates over the old one, data stays)
+        run: |
+          mkdir -p ~/.android
+          cp rc-debug.keystore ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android | tail -2
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: RC-Trading-Journal-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
